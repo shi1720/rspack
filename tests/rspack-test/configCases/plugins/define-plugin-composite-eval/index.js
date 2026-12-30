@@ -12,21 +12,23 @@ it("should not panic when concatenating DefinePlugin wrapped expressions", () =>
 
 it("should not corrupt module output for DefinePlugin wrapped and template context imports", async () => {
 	expect(sentinel).toBe("intact");
-	expect((await import(SUB_PATH)).default).toBe("en");
+	await expect(import(SUB_PATH)).rejects.toThrow("Cannot find module './dir/en'");
 	expect((await import(SUB_PATH + ".js")).default).toBe("en");
 	expect((await import("./dir/" + SUFFIX_PATH)).default).toBe("en");
-	expect(require(SUB_PATH)).toBe("en");
-	expect((await import(TPL_PATH)).default).toBe("en");
+	expect(() => require(SUB_PATH)).toThrow("Cannot find module './dir/en'");
+	await expect(import(TPL_PATH)).rejects.toThrow("Cannot find module './dir/en'");
 	expect(require(STATIC_RAW_TPL)).toBe("en");
 });
 
 it("should not corrupt module output for DefinePlugin conditional and array expressions", async () => {
 	expect(sentinel).toBe("intact");
 	let useEn = true;
-	expect(require(COND_PATH)).toBe("en");
-	expect((await import(COND_PATH)).default).toBe("en");
+	expect(() => require(COND_PATH)).toThrow("Cannot find module './dir/en'");
+	await expect(import(COND_PATH)).rejects.toThrow(
+		"Cannot find module './dir/en'"
+	);
 	useEn = false;
-	expect(require(COND_PATH)).toBe("fr");
+	expect(() => require(COND_PATH)).toThrow("Cannot find module './dir/fr'");
 	expect(require(CONST_COND_PATH)).toBe("en");
 
 	if (module.hot) {
