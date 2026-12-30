@@ -2,7 +2,7 @@ use rspack_core::DependencyRange;
 use rspack_util::{SpanExt, concat_string, ryu_js};
 use smallvec::{SmallVec, smallvec};
 use swc_next_ecma_ast::{
-  BinaryExpression, BinaryOperator, GetSpan, LogicalExpression, LogicalOperator,
+  BinaryExpression, BinaryOperator, GetSpan, LogicalExpression, LogicalOperator, Span,
 };
 
 use crate::{
@@ -304,8 +304,10 @@ fn handle_add<'parser>(
   let ast = scanner.ast.ast;
   assert_eq!(expr.operator(ast), BinaryOperator::Add);
   let right = scanner.evaluate_expression(expr.right(ast));
-  let mut res =
-    BasicEvaluatedExpression::with_range(expr.span(ast).real_lo(), expr.span(ast).real_hi());
+  let outer_span = expr.span(ast);
+  let left_expr_span = expr.left(ast).span(ast);
+  let right_expr_span = expr.right(ast).span(ast);
+  let mut res = BasicEvaluatedExpression::with_range(outer_span.real_lo(), outer_span.real_hi());
   let had_side_effects = left.could_have_side_effects() || right.could_have_side_effects();
   if left.is_string() {
     if right.is_string() {
@@ -317,16 +319,25 @@ fn handle_add<'parser>(
         ryu_js::Buffer::new().format(right.number())
       ));
     } else if right.is_wrapped() {
-      let (right_prefix, right_postfix, right_inner_expressions) =
+      let (right_prefix, right_postfix, mut right_inner_expressions) =
         right.into_wrapped().expect("right should be wrapped");
       if let Some(prefix) = right_prefix.as_ref()
         && prefix.is_string()
+        && let Some((start, end)) = join_adjacent_binary_ranges(
+          outer_span,
+          left_expr_span,
+          right_expr_span,
+          left.range_ref(),
+          prefix.range_ref(),
+        )
       {
-        let (start, end) = join_locations(left.range_ref(), prefix.range_ref());
         let mut left_prefix = BasicEvaluatedExpression::with_range(start, end);
         left_prefix.set_string(concat_string!(left.string(), prefix.string()));
         res.set_wrapped(Some(left_prefix), right_postfix, right_inner_expressions)
       } else {
+        if let Some(prefix) = right_prefix {
+          right_inner_expressions.insert(0, prefix);
+        }
         res.set_wrapped(Some(left), right_postfix, right_inner_expressions);
       }
     } else {
@@ -359,8 +370,14 @@ fn handle_add<'parser>(
     if let Some(postfix) = left_postfix.as_ref()
       && postfix.is_string()
       && right.is_string()
+      && let Some(range) = join_adjacent_binary_ranges(
+        outer_span,
+        left_expr_span,
+        right_expr_span,
+        postfix.range_ref(),
+        right.range_ref(),
+      )
     {
-      let range = join_locations(postfix.range_ref(), right.range_ref());
       let mut right_postfix = BasicEvaluatedExpression::with_range(range.0, range.1);
       right_postfix.set_string(concat_string!(postfix.string(), right.string()));
       res.set_wrapped(
@@ -371,8 +388,14 @@ fn handle_add<'parser>(
     } else if let Some(postfix) = left_postfix.as_ref()
       && postfix.is_string()
       && right.is_number()
+      && let Some(range) = join_adjacent_binary_ranges(
+        outer_span,
+        left_expr_span,
+        right_expr_span,
+        postfix.range_ref(),
+        right.range_ref(),
+      )
     {
-      let range = join_locations(postfix.range_ref(), right.range_ref());
       let mut right_postfix = BasicEvaluatedExpression::with_range(range.0, range.1);
       right_postfix.set_string(format!(
         "{}{}",
@@ -385,12 +408,18 @@ fn handle_add<'parser>(
         std::mem::take(&mut left_inner_expressions),
       )
     } else if right.is_string() {
+      if let Some(postfix) = left_postfix.take() {
+        left_inner_expressions.push(postfix);
+      }
       res.set_wrapped(
         left_prefix.take(),
         Some(right),
         std::mem::take(&mut left_inner_expressions),
       );
     } else if right.is_number() {
+      if let Some(postfix) = left_postfix.take() {
+        left_inner_expressions.push(postfix);
+      }
       let range = right.range();
       let mut postfix = BasicEvaluatedExpression::with_range(range.0, range.1);
       postfix.set_string(ryu_js::Buffer::new().format(right.number()).to_owned());
@@ -655,25 +684,28 @@ pub fn eval_logical_expression<'parser>(
   evaluated
 }
 
-fn join_locations(start: Option<&DependencyRange>, end: Option<&DependencyRange>) -> (u32, u32) {
-  match (start, end) {
-    (None, None) => unreachable!("invalid range"),
-    (None, Some(end)) => (end.start, end.end),
-    (Some(start), None) => (start.start, start.end),
-    (Some(start), Some(end)) => {
-      join_ranges(Some((start.start, start.end)), Some((end.start, end.end)))
-    }
-  }
-}
-
-fn join_ranges(start: Option<(u32, u32)>, end: Option<(u32, u32)>) -> (u32, u32) {
-  match (start, end) {
-    (None, None) => unreachable!("invalid range"),
-    (None, Some(end)) => end,
-    (Some(start), None) => start,
-    (Some(start), Some(end)) => {
-      assert!(start.0 <= end.1);
-      (start.0, end.1)
-    }
+/// Joins two operand ranges of a `+` binary expression only when AST spans
+/// guarantee no parentheses or other syntax sit between them.
+fn join_adjacent_binary_ranges(
+  outer_span: Span,
+  left_expr_span: Span,
+  right_expr_span: Span,
+  left_range: Option<&DependencyRange>,
+  right_range: Option<&DependencyRange>,
+) -> Option<(u32, u32)> {
+  let (Some(left_range), Some(right_range)) = (left_range, right_range) else {
+    return None;
+  };
+  if outer_span.real_lo() == left_expr_span.real_lo()
+    && left_expr_span.real_hi() == left_range.end
+    && outer_span.real_hi() == right_expr_span.real_hi()
+    && right_expr_span.real_lo() == right_range.start
+    && left_range.start <= left_range.end
+    && left_range.end < right_range.start
+    && right_range.start <= right_range.end
+  {
+    Some((left_range.start, right_range.end))
+  } else {
+    None
   }
 }

@@ -159,8 +159,8 @@ impl<'p, 'a> JavascriptParserPlugin<'p, 'a> for InitializeEvaluating {
       if param.is_string() && param.could_have_side_effects() {
         return None;
       }
-      let mut suffix_parts: SmallVec<[String; 4]> = SmallVec::new();
-      let mut suffix_range: Option<(u32, u32)> = None;
+      let mut constant_parts: SmallVec<[String; 4]> = SmallVec::new();
+      let mut string_suffix: Option<BasicEvaluatedExpression<'p>> = None;
       let mut has_unknown_params = false;
       let mut inner_exprs: Vec<BasicEvaluatedExpression<'p>> = Vec::new();
       for arg in ast.nodes(args).rev() {
@@ -174,37 +174,38 @@ impl<'p, 'a> JavascriptParserPlugin<'p, 'a> for InitializeEvaluating {
           continue;
         }
         let value = arg_expr.as_string()?;
-        let range = arg_expr.range();
-        suffix_range = Some((range.0, suffix_range.map_or(range.1, |range| range.1)));
-        suffix_parts.push(value);
+        if string_suffix.is_none() {
+          let range = arg_expr.range();
+          let mut suffix = BasicEvaluatedExpression::with_range(range.0, range.1);
+          suffix.set_string(value.clone());
+          string_suffix = Some(suffix);
+        } else {
+          inner_exprs.push(arg_expr);
+        }
+        constant_parts.push(value);
       }
-      // Keep reverse argument evaluation, but copy the constant suffix only once.
-      let join_suffix = |prefix: &str| {
-        let mut value =
-          String::with_capacity(prefix.len() + suffix_parts.iter().map(String::len).sum::<usize>());
-        value.push_str(prefix);
-        for part in suffix_parts.iter().rev() {
+      if !has_unknown_params && param.is_string() {
+        let mut value = String::with_capacity(
+          param.string().len() + constant_parts.iter().map(String::len).sum::<usize>(),
+        );
+        value.push_str(param.string());
+        for part in constant_parts.iter().rev() {
           value.push_str(part);
         }
-        value
-      };
-      if !has_unknown_params && param.is_string() {
         let mut eval = BasicEvaluatedExpression::with_range(span.real_lo(), span.real_hi());
-        eval.set_string(join_suffix(param.string()));
+        eval.set_string(value);
         return Some(eval);
       }
-      let string_suffix = suffix_range.map(|range| {
-        let mut eval = BasicEvaluatedExpression::with_range(range.0, range.1);
-        eval.set_string(join_suffix(""));
-        eval
-      });
       if has_unknown_params {
         let (prefix, inner) = if param.is_string() {
           inner_exprs.reverse();
           (Some(param.clone()), inner_exprs)
         } else if param.is_wrapped() {
-          let (prefix, _, mut wrapped_inner_exprs) =
+          let (prefix, postfix, mut wrapped_inner_exprs) =
             param.clone().into_wrapped().expect("checked wrapped");
+          if let Some(postfix) = postfix {
+            wrapped_inner_exprs.push(postfix);
+          }
           inner_exprs.reverse();
           wrapped_inner_exprs.extend(inner_exprs);
           (prefix, wrapped_inner_exprs)
@@ -217,7 +218,15 @@ impl<'p, 'a> JavascriptParserPlugin<'p, 'a> for InitializeEvaluating {
         return Some(eval);
       } else if param.is_wrapped() {
         let (prefix, postfix, mut inner) = param.clone().into_wrapped().expect("checked wrapped");
-        let postfix = string_suffix.or(postfix);
+        let postfix = if string_suffix.is_some() {
+          if let Some(old_postfix) = postfix {
+            inner.push(old_postfix);
+          }
+          string_suffix
+        } else {
+          postfix
+        };
+        inner_exprs.reverse();
         inner.extend(inner_exprs);
         let mut eval = BasicEvaluatedExpression::with_range(span.real_lo(), span.real_hi());
         eval.set_wrapped(prefix, postfix, inner);

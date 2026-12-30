@@ -518,6 +518,15 @@ impl<'a> BasicEvaluatedExpression<'a> {
     self.side_effects = true;
   }
 
+  pub(crate) fn strip_member_path(&mut self) {
+    if matches!(self.payload, Payload::MemberIdentifier(_))
+      && let Payload::MemberIdentifier(member) =
+        std::mem::replace(&mut self.payload, Payload::Unknown)
+    {
+      self.payload = Payload::Identifier(member.identifier, member.root_info);
+    }
+  }
+
   pub fn set_dependency(&mut self, dep_data: DependencyData) {
     self.payload = Payload::Dependency(dep_data);
     self.side_effects = true;
