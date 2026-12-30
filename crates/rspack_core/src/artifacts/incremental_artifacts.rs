@@ -1,6 +1,6 @@
 use crate::{
-  BuildChunkGraphArtifact, Compilation, artifacts::ArtifactExt, incremental::IncrementalPasses,
-  recover_artifact,
+  BuildChunkGraphArtifact, Compilation, artifacts::ArtifactExt, fast_drop,
+  incremental::IncrementalPasses, recover_artifact,
 };
 
 /// Owns the previous compilation artifacts used by incremental passes.
@@ -25,6 +25,27 @@ impl IncrementalArtifacts {
 
   pub(crate) fn store_previous_compilation(&mut self, compilation: Box<Compilation>) {
     self.previous_compilation = Some(compilation);
+  }
+
+  /// Release a full rebuild's previous compilation after `thisCompilation`.
+  pub(crate) fn free_previous_compilation(&mut self, compilation: &mut Compilation) {
+    let Some(mut previous) = self.previous_compilation.take() else {
+      return;
+    };
+
+    // These caches normally move during pass recovery, even with incremental
+    // compilation disabled. Transfer them before dropping their owner.
+    recover_artifact(
+      &compilation.incremental,
+      &mut compilation.process_runtime_requirements_cache_artifact,
+      &mut previous.process_runtime_requirements_cache_artifact,
+    );
+    recover_artifact(
+      &compilation.incremental,
+      &mut compilation.chunk_render_cache_artifact,
+      &mut previous.chunk_render_cache_artifact,
+    );
+    fast_drop(previous);
   }
 
   /// Frees the previous compilation's assets. Recovery never reads them.
